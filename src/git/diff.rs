@@ -97,6 +97,20 @@ pub fn compute_file_diff(
     commit: git2::Oid,
     path: &str,
 ) -> Result<DiffResult, GitError> {
+    diff_trees(repo, parent, commit, Some(path))
+}
+
+/// Every file a root commit adds, diffed against the empty tree.
+pub fn compute_root_diff(repo: &GitRepo, commit: git2::Oid) -> Result<DiffResult, GitError> {
+    diff_trees(repo, None, commit, None)
+}
+
+fn diff_trees(
+    repo: &GitRepo,
+    parent: Option<git2::Oid>,
+    commit: git2::Oid,
+    path: Option<&str>,
+) -> Result<DiffResult, GitError> {
     let repository = repo.repository();
     let to_commit = repository.find_commit(commit)?;
     let to_tree = to_commit.tree()?;
@@ -107,8 +121,10 @@ pub fn compute_file_diff(
 
     let mut opts = git2::DiffOptions::new();
     opts.context_lines(3);
-    opts.pathspec(path);
-    opts.disable_pathspec_match(true);
+    if let Some(path) = path {
+        opts.pathspec(path);
+        opts.disable_pathspec_match(true);
+    }
 
     let diff = repository.diff_tree_to_tree(from_tree.as_ref(), Some(&to_tree), Some(&mut opts))?;
     let short = |oid: git2::Oid| oid.to_string()[..7].to_string();

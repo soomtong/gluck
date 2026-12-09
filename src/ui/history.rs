@@ -119,7 +119,8 @@ pub fn render_history(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
         ("[J/K]", "page"),
         ("[w]", "wrap"),
         ("[c]", "color"),
-        ("[L/Esc]", "diff"),
+        ("[L]", "commit diff"),
+        ("[Esc]", "back"),
     ];
     hints.extend(layout::ask_hints(app));
     if app.repo_changed {

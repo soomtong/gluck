@@ -363,13 +363,18 @@ impl App {
             }
         }
 
-        // History panel: j/k and ↑/↓ move through the file's commits, L/Esc
-        // return to the commit diff. File navigation, the layout toggle and
+        // History panel: j/k and ↑/↓ move through the file's commits; Esc
+        // returns to the diff it was opened from, L opens the selected
+        // commit's full diff. File navigation, the layout toggle and
         // mode switches don't apply to a single-file history.
         if self.in_history() {
             match code {
-                KeyCode::Esc | KeyCode::Char('L') => {
+                KeyCode::Esc => {
                     self.close_history();
+                    return;
+                }
+                KeyCode::Char('L') => {
+                    self.history_to_commit_diff();
                     return;
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -1737,7 +1742,55 @@ impl App {
         }
     }
 
-    /// `L`/`Esc` in History: back to the commit diff it was opened from.
+    /// `L` in History: the selected history commit's full commit diff
+    /// (against its first parent, like Pick `Tab`), with the history file
+    /// selected. Keeps the origin's layout; unified keeps the reading
+    /// position since the file's lines are the same there.
+    fn history_to_commit_diff(&mut self) {
+        let Mode::Diff(state) = &self.mode else {
+            return;
+        };
+        let Some(hist) = &state.history else {
+            return;
+        };
+        let entry = &hist.entries[hist.selected];
+        let commit = entry.commit.clone();
+        let parent = entry.parent.clone();
+        let path = hist.path.clone();
+        let side_by_side = hist.origin.side_by_side;
+        let prev_view_file = hist.origin.prev_view_file;
+        let scroll = if side_by_side { 0 } else { state.scroll };
+
+        let diff = match &parent {
+            Some(p) => self
+                .diff_cache
+                .get_or_compute(&self.repo, p, &commit)
+                .cloned(),
+            None => crate::git::diff::compute_root_diff(&self.repo, commit.id),
+        };
+        let Ok(diff) = diff else {
+            self.set_notice("could not diff this commit".into());
+            return;
+        };
+        // A root commit diffs against the empty tree; `from` only keys
+        // caches there (see `history_diff_state`).
+        let from = parent.unwrap_or_else(|| commit.clone());
+        let mut next = DiffState::new(from, commit, diff);
+        next.side_by_side = side_by_side;
+        next.prev_view_file = prev_view_file;
+        if let Some(pos) = next.diff_result.files.iter().position(|f| {
+            f.change
+                .as_ref()
+                .is_some_and(|c| c.new_path() == Some(&path) || c.old_path() == Some(&path))
+        }) {
+            next.selected_file = pos;
+            next.scroll = scroll.min(next.max_scroll());
+        }
+        self.selection = None;
+        self.mode = Mode::Diff(next);
+    }
+
+    /// `Esc` in History: back to the commit diff it was opened from.
     fn close_history(&mut self) {
         if let Mode::Diff(state) = &mut self.mode {
             if let Some(hist) = state.history.take() {
@@ -4806,7 +4859,7 @@ mod tests {
     }
 
     #[test]
-    fn test_history_jk_moves_commits_and_l_restores_diff() {
+    fn test_history_jk_moves_commits_and_esc_restores_diff() {
         let (_dir, mut app) = history_ready_app();
         let origin = app.mode.clone();
         app.handle_key(KeyCode::Char('H'));
@@ -4821,7 +4874,7 @@ mod tests {
         app.handle_key(KeyCode::Char('k'));
         assert_eq!(history_of(&app).selected, 0);
 
-        app.handle_key(KeyCode::Char('L'));
+        app.handle_key(KeyCode::Esc);
         assert_eq!(app.mode, origin);
     }
 
@@ -4872,5 +4925,59 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(history_of(&app).selected, 1);
+    }
+
+    #[test]
+    fn test_history_l_opens_selected_commit_diff() {
+        let (dir, repo) = init_test_repo();
+        add_file_commit(&repo, "a.txt", b"one\n", "Add a");
+        add_file_commit(&repo, "b.txt", b"x\n", "Add b");
+        add_file_commit(&repo, "a.txt", b"two\n", "Edit a");
+        add_file_commit(&repo, "c.txt", b"y\n", "Add c");
+        add_file_commit(&repo, "a.txt", b"three\n", "Edit a again");
+        let git_repo = GitRepo::open(dir.path()).unwrap();
+        let mut app = App::new(git_repo, Config::default()).unwrap();
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Char('v')); // origin layout: unified
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j')); // "Edit a"
+
+        app.handle_key(KeyCode::Char('L'));
+        let Mode::Diff(s) = &app.mode else {
+            panic!("expected diff")
+        };
+        assert!(s.history.is_none());
+        assert_eq!(s.to.message, "Edit a");
+        assert_eq!(s.from.message, "Add b", "first parent");
+        assert_eq!(s.selected_path(), Some("a.txt"));
+        assert!(!s.side_by_side, "origin layout kept");
+
+        // From there Esc goes to Pick on that commit, like any commit diff.
+        app.handle_key(KeyCode::Esc);
+        let Mode::Pick(p) = &app.mode else {
+            panic!("expected pick")
+        };
+        assert_eq!(p.commits[p.filtered_indices[p.selected]].message, "Edit a");
+    }
+
+    #[test]
+    fn test_history_l_on_root_commit_shows_all_added_files() {
+        let (dir, repo) = init_test_repo();
+        add_file_commit(&repo, "a.txt", b"one\n", "Add a");
+        add_file_commit(&repo, "a.txt", b"two\n", "Edit a");
+        let git_repo = GitRepo::open(dir.path()).unwrap();
+        let mut app = App::new(git_repo, Config::default()).unwrap();
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Tab);
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j')); // root "Add a"
+        app.handle_key(KeyCode::Char('L'));
+        let Mode::Diff(s) = &app.mode else {
+            panic!("expected diff")
+        };
+        assert!(s.history.is_none());
+        assert_eq!(s.to.message, "Add a");
+        assert_eq!(s.selected_path(), Some("a.txt"));
     }
 }
