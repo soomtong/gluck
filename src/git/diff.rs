@@ -81,6 +81,45 @@ pub fn compute_diff(
 
     let diff = repository.diff_tree_to_tree(Some(&from_tree), Some(&to_tree), Some(&mut opts))?;
 
+    Ok(DiffResult {
+        files: collect_files(&diff)?,
+        from_id: from.short_id.clone(),
+        to_id: to.short_id.clone(),
+    })
+}
+
+/// Diff of a single `path` introduced by `commit` against `parent` (the
+/// empty tree for a root commit). Yields at most one file; none when the
+/// path is unchanged between the two trees.
+pub fn compute_file_diff(
+    repo: &GitRepo,
+    parent: Option<git2::Oid>,
+    commit: git2::Oid,
+    path: &str,
+) -> Result<DiffResult, GitError> {
+    let repository = repo.repository();
+    let to_commit = repository.find_commit(commit)?;
+    let to_tree = to_commit.tree()?;
+    let from_tree = match parent {
+        Some(oid) => Some(repository.find_commit(oid)?.tree()?),
+        None => None,
+    };
+
+    let mut opts = git2::DiffOptions::new();
+    opts.context_lines(3);
+    opts.pathspec(path);
+    opts.disable_pathspec_match(true);
+
+    let diff = repository.diff_tree_to_tree(from_tree.as_ref(), Some(&to_tree), Some(&mut opts))?;
+    let short = |oid: git2::Oid| oid.to_string()[..7].to_string();
+    Ok(DiffResult {
+        files: collect_files(&diff)?,
+        from_id: parent.map(short).unwrap_or_default(),
+        to_id: short(commit),
+    })
+}
+
+fn collect_files(diff: &git2::Diff<'_>) -> Result<Vec<DiffFile>, GitError> {
     let files: RefCell<Vec<DiffFile>> = RefCell::new(Vec::new());
     let current_file_index: RefCell<Option<usize>> = RefCell::new(None);
 
@@ -134,11 +173,7 @@ pub fn compute_diff(
         }),
     )?;
 
-    Ok(DiffResult {
-        files: files.into_inner(),
-        from_id: from.short_id.clone(),
-        to_id: to.short_id.clone(),
-    })
+    Ok(files.into_inner())
 }
 
 #[cfg(test)]

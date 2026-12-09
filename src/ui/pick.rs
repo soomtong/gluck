@@ -27,7 +27,10 @@ fn tag_spans(tags: &[String], palette: &Palette) -> Vec<Span<'static>> {
     spans
 }
 
-fn format_commit_line(commit: &crate::git::commit::CommitInfo, palette: &Palette) -> Line<'static> {
+pub(crate) fn format_commit_line(
+    commit: &crate::git::commit::CommitInfo,
+    palette: &Palette,
+) -> Line<'static> {
     let date_str = format_date(commit.date);
     let mut spans = vec![
         Span::styled(

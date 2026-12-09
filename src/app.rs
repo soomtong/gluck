@@ -11,7 +11,9 @@ use crate::git::repo::GitRepo;
 use crate::git::store::CommitStore;
 use crate::git::tree::{is_binary_blob, read_blob, EntryKind};
 use crate::highlight::HighlightEngine;
-use crate::mode::{Action, DiffState, KeyBindings, Mode, PickState, SearchState, ViewState};
+use crate::mode::{
+    Action, DiffState, FileHistory, KeyBindings, Mode, PickState, SearchState, ViewState,
+};
 use crate::search::modal_state::SemanticSearchModal;
 use crate::search::SearchEngine;
 use crate::search::SearchOutcome;
@@ -133,6 +135,9 @@ pub struct App {
     pub pick_list_area: Option<Rect>,
     pub pick_list_offset: usize,
     pub pick_files_offset: usize,
+    /// History panel commit list (Diff `H`).
+    pub history_list_area: Option<Rect>,
+    pub history_list_offset: usize,
     last_click: Option<(Instant, usize)>,
     // Ask (LLM explain): drawer state, its rect, the content pane's row
     // map (captured at render time) and the mouse selection over it.
@@ -195,6 +200,8 @@ impl App {
             pick_list_area: None,
             pick_list_offset: 0,
             pick_files_offset: 0,
+            history_list_area: None,
+            history_list_offset: 0,
             last_click: None,
             ask_panel: AskPanel::new(),
             ask_panel_area: None,
@@ -356,11 +363,40 @@ impl App {
             }
         }
 
+        // History panel: j/k and ↑/↓ move through the file's commits, L/Esc
+        // return to the commit diff. File navigation, the layout toggle and
+        // mode switches don't apply to a single-file history.
+        if self.in_history() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('L') => {
+                    self.close_history();
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.history_move(true);
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.history_move(false);
+                    return;
+                }
+                KeyCode::Char('h' | 'l' | 'H' | 'v')
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab => return,
+                _ => {}
+            }
+        }
+
         // Diff mode: h/l and ←/→ navigate files; j/k scroll the diff one
-        // line, ↑/↓ page like J/K. With the Ask panel open j/k went to it
-        // above.
+        // line, ↑/↓ page like J/K; H opens the selected file's history.
+        // With the Ask panel open j/k went to it above.
         if matches!(self.mode, Mode::Diff(_)) {
             match code {
+                KeyCode::Char('H') => {
+                    self.open_history();
+                    return;
+                }
                 KeyCode::Down => {
                     self.page_down();
                     return;
@@ -849,6 +885,11 @@ impl App {
                     self.move_up();
                 }
             }
+            Mode::Diff(_)
+                if self.in_history() && rect_contains(self.history_list_area, col, row) =>
+            {
+                self.history_move(down);
+            }
             Mode::Diff(_) => {
                 if let Mode::Diff(state) = &mut self.mode {
                     if down {
@@ -877,7 +918,16 @@ impl App {
                     self.pick_click(idx);
                 }
             }
-            Mode::Diff(_) => {}
+            Mode::Diff(_) => {
+                if !self.in_history() {
+                    return;
+                }
+                if let Some(idx) =
+                    list_row_index(self.history_list_area, self.history_list_offset, col, row)
+                {
+                    self.history_select(idx);
+                }
+            }
         }
     }
 
@@ -1293,6 +1343,10 @@ impl App {
     }
 
     fn next_commit(&mut self) {
+        if self.in_history() {
+            self.history_move(false);
+            return;
+        }
         if matches!(self.mode, Mode::Pick(_)) {
             self.move_up();
             return;
@@ -1360,6 +1414,10 @@ impl App {
     }
 
     fn prev_commit(&mut self) {
+        if self.in_history() {
+            self.history_move(true);
+            return;
+        }
         if matches!(self.mode, Mode::Pick(_)) {
             self.move_down();
             return;
@@ -1554,6 +1612,138 @@ impl App {
         }
         if matches!(&self.mode, Mode::Pick(_)) {
             self.update_pick_diff();
+        }
+    }
+
+    fn in_history(&self) -> bool {
+        matches!(&self.mode, Mode::Diff(s) if s.history.is_some())
+    }
+
+    /// `H` in Diff: list the commits that changed the selected file and
+    /// show the current commit's change to it (or the newest one when the
+    /// current commit isn't in that history).
+    fn open_history(&mut self) {
+        let Mode::Diff(state) = &self.mode else {
+            return;
+        };
+        if state.history.is_some() {
+            return;
+        }
+        let Some(path) = state.selected_path().map(str::to_string) else {
+            return;
+        };
+        let entries = match crate::git::history::file_history(&self.repo, &path, state.to.id) {
+            Ok(entries) if !entries.is_empty() => entries,
+            Ok(_) => {
+                self.set_notice(format!("no history for {path}"));
+                return;
+            }
+            Err(e) => {
+                self.set_notice(format!("history failed: {e}"));
+                return;
+            }
+        };
+        let selected = entries
+            .iter()
+            .position(|e| e.commit.id == state.to.id)
+            .unwrap_or(0);
+        // Same commit and same base: the file diff equals what is on
+        // screen, so keep the reading position.
+        let entry = &entries[selected];
+        let same_view = entry.commit.id == state.to.id
+            && entry.parent.as_ref().map(|p| p.id) == Some(state.from.id);
+        let scroll = if same_view { state.scroll } else { 0 };
+        let history = Box::new(FileHistory {
+            path,
+            entries,
+            selected,
+            origin: state.clone(),
+        });
+        match self.history_diff_state(history) {
+            Ok(mut next) => {
+                next.scroll = scroll.min(next.max_scroll());
+                self.history_list_offset = 0;
+                self.selection = None;
+                self.mode = Mode::Diff(next);
+            }
+            Err(_) => self.set_notice("history failed: could not diff the file".into()),
+        }
+    }
+
+    /// The Diff state showing `hist.selected`'s change to the file, always
+    /// unified so it fits the right half. Hands `hist` back on failure.
+    fn history_diff_state(&self, hist: Box<FileHistory>) -> Result<DiffState, Box<FileHistory>> {
+        let entry = &hist.entries[hist.selected];
+        let diff = crate::git::diff::compute_file_diff(
+            &self.repo,
+            entry.parent.as_ref().map(|p| p.id),
+            entry.commit.id,
+            &hist.path,
+        );
+        let Ok(diff) = diff else {
+            return Err(hist);
+        };
+        // A root commit diffs against the empty tree; `from` only keys
+        // caches there, and the added file has no old side to load.
+        let from = entry.parent.clone().unwrap_or_else(|| entry.commit.clone());
+        let mut state = DiffState::new(from, entry.commit.clone(), diff);
+        state.side_by_side = false;
+        state.prev_view_file = hist.origin.prev_view_file;
+        state.history = Some(hist);
+        Ok(state)
+    }
+
+    /// Move the History selection one commit older (`down`) or newer.
+    fn history_move(&mut self, down: bool) {
+        let Mode::Diff(state) = &self.mode else {
+            return;
+        };
+        let Some(hist) = &state.history else {
+            return;
+        };
+        let idx = if down {
+            (hist.selected + 1).min(hist.entries.len().saturating_sub(1))
+        } else {
+            hist.selected.saturating_sub(1)
+        };
+        self.history_select(idx);
+    }
+
+    fn history_select(&mut self, idx: usize) {
+        let Mode::Diff(state) = &mut self.mode else {
+            return;
+        };
+        let Some(mut hist) = state.history.take() else {
+            return;
+        };
+        if idx >= hist.entries.len() || idx == hist.selected {
+            state.history = Some(hist);
+            return;
+        }
+        let prev = hist.selected;
+        hist.selected = idx;
+        match self.history_diff_state(hist) {
+            Ok(next) => {
+                self.selection = None;
+                self.mode = Mode::Diff(next);
+            }
+            Err(mut hist) => {
+                hist.selected = prev;
+                if let Mode::Diff(state) = &mut self.mode {
+                    state.history = Some(hist);
+                }
+                self.set_notice("could not diff this commit".into());
+            }
+        }
+    }
+
+    /// `L`/`Esc` in History: back to the commit diff it was opened from.
+    fn close_history(&mut self) {
+        if let Mode::Diff(state) = &mut self.mode {
+            if let Some(hist) = state.history.take() {
+                self.selection = None;
+                self.mode = Mode::Diff(hist.origin);
+            }
         }
     }
 
@@ -4574,5 +4764,113 @@ mod tests {
             panic!("expected view")
         };
         assert!(!s.tree.is_empty());
+    }
+
+    // ── File history ──
+
+    /// Pick → View (Third commit) → Diff, with a.txt selected.
+    fn history_ready_app() -> (tempfile::TempDir, App) {
+        let (dir, mut app) = test_app();
+        app.handle_key(KeyCode::Enter);
+        app.handle_key(KeyCode::Tab);
+        let Mode::Diff(s) = &app.mode else {
+            panic!("expected diff")
+        };
+        assert_eq!(s.selected_path(), Some("a.txt"));
+        (dir, app)
+    }
+
+    fn history_of(app: &App) -> &FileHistory {
+        let Mode::Diff(s) = &app.mode else {
+            panic!("expected diff")
+        };
+        s.history.as_deref().expect("history open")
+    }
+
+    #[test]
+    fn test_history_opens_with_file_commits_and_unified_diff() {
+        let (_dir, mut app) = history_ready_app();
+        app.handle_key(KeyCode::Char('H'));
+        let hist = history_of(&app);
+        assert_eq!(hist.path, "a.txt");
+        let msgs: Vec<&str> = hist
+            .entries
+            .iter()
+            .map(|e| e.commit.message.as_str())
+            .collect();
+        assert_eq!(msgs, vec!["Third commit", "First commit"]);
+        assert_eq!(hist.selected, 0, "current commit preselected");
+        let Mode::Diff(s) = &app.mode else { panic!() };
+        assert!(!s.side_by_side);
+        assert_eq!(s.diff_result.files.len(), 1);
+    }
+
+    #[test]
+    fn test_history_jk_moves_commits_and_l_restores_diff() {
+        let (_dir, mut app) = history_ready_app();
+        let origin = app.mode.clone();
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(history_of(&app).selected, 1);
+        let Mode::Diff(s) = &app.mode else { panic!() };
+        assert_eq!(s.to.message, "First commit");
+        assert_eq!(s.diff_result.files.len(), 1, "root commit diffs vs empty");
+        // Clamped at the oldest entry.
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(history_of(&app).selected, 1);
+        app.handle_key(KeyCode::Char('k'));
+        assert_eq!(history_of(&app).selected, 0);
+
+        app.handle_key(KeyCode::Char('L'));
+        assert_eq!(app.mode, origin);
+    }
+
+    #[test]
+    fn test_history_esc_returns_to_diff_not_pick() {
+        let (_dir, mut app) = history_ready_app();
+        let origin = app.mode.clone();
+        app.handle_key(KeyCode::Char('H'));
+        // File/mode keys are inert inside History.
+        for code in [KeyCode::Char('l'), KeyCode::Char('h'), KeyCode::Tab] {
+            app.handle_key(code);
+            history_of(&app);
+        }
+        app.handle_key(KeyCode::Esc);
+        assert_eq!(app.mode, origin);
+        app.handle_key(KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Pick(_)));
+    }
+
+    #[test]
+    fn test_history_ctrl_np_move_commits() {
+        let (_dir, mut app) = history_ready_app();
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_ctrl_key(KeyCode::Char('n'));
+        assert_eq!(history_of(&app).selected, 1);
+        app.handle_ctrl_key(KeyCode::Char('p'));
+        assert_eq!(history_of(&app).selected, 0);
+    }
+
+    #[test]
+    fn test_history_renders_list_and_click_selects() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (_dir, mut app) = history_ready_app();
+        app.handle_key(KeyCode::Char('H'));
+        let lines = render_to_lines(&mut app, 100, 20);
+        let text = lines.join("\n");
+        assert!(text.contains("HISTORY: a.txt"));
+        assert!(text.contains("2 commits"));
+        assert!(text.contains("Third commit"));
+        let area = app.history_list_area.expect("list area recorded");
+        assert_eq!(area.width, 50, "list takes half the width");
+
+        // Second list row (inside the border) → older entry.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 2,
+            row: area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(history_of(&app).selected, 1);
     }
 }

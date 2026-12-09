@@ -11,6 +11,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Tabs};
 
 pub fn render_diff(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    if matches!(&app.mode, Mode::Diff(s) if s.history.is_some()) {
+        crate::ui::history::render_history(frame, area, app);
+        return;
+    }
     let (header, body, footer) = layout::app_layout(area);
     let (body, ask_area) = ask_panel::split(body, app.ask_panel.is_open());
     let mut content_rows = None;
@@ -126,6 +130,7 @@ pub fn render_diff(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
     };
     let mut hints = vec![
         ("[h/l/←/→]", "file"),
+        ("[H]", "history"),
         (scroll_keys, "scroll"),
         ("[J/K/↑/↓]", "page"),
         ("[^P/^N]", "commit"),
@@ -233,9 +238,9 @@ fn style_for_line(line: &DiffLine, palette: &crate::theme::Palette) -> Style {
 /// content keeps its syntax colors over a tinted row; without it, lines are
 /// plain text in the added/removed fg — also the plain-palette fallback.
 #[derive(Clone, Copy)]
-struct DiffColors<'a> {
-    palette: &'a crate::theme::Palette,
-    advanced: Option<&'a DiffHighlight>,
+pub(crate) struct DiffColors<'a> {
+    pub(crate) palette: &'a crate::theme::Palette,
+    pub(crate) advanced: Option<&'a DiffHighlight>,
 }
 
 /// Styles for one diff line's display rows.
@@ -446,7 +451,7 @@ fn change_partners(lines: &[DiffLine]) -> Vec<Option<usize>> {
 }
 
 /// Returns the logical line (`file.lines` index) shown on each row.
-fn render_unified(
+pub(crate) fn render_unified(
     frame: &mut ratatui::Frame,
     area: Rect,
     file: &DiffFile,

@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod commit;
 pub mod diff;
+pub mod history;
 pub mod repo;
 pub mod store;
 pub mod tree;

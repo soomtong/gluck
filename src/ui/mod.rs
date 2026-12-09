@@ -1,6 +1,7 @@
 pub mod ask_panel;
 pub mod diff;
 pub mod diff_words;
+pub mod history;
 pub mod layout;
 pub mod pick;
 pub mod repaint;

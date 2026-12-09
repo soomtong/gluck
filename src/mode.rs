@@ -303,6 +303,20 @@ pub struct DiffState {
     pub side_by_side: bool,
     pub scroll: usize,
     pub prev_view_file: usize,
+    /// Single-file History panel (`H`). While open, this state shows the
+    /// selected history commit's diff of that one file; the commit diff to
+    /// return to is kept in `FileHistory::origin`.
+    pub history: Option<Box<FileHistory>>,
+}
+
+/// Commits that changed one file, listed left of its diff (`H` in Diff).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileHistory {
+    pub path: String,
+    pub entries: Vec<crate::git::history::HistoryEntry>,
+    pub selected: usize,
+    /// The commit-wide Diff state restored by `L`/`Esc`.
+    pub origin: DiffState,
 }
 
 impl DiffState {
@@ -315,7 +329,17 @@ impl DiffState {
             side_by_side: true,
             scroll: 0,
             prev_view_file: 0,
+            history: None,
         }
+    }
+
+    /// Path of the selected diff file (new path, or old path if deleted).
+    pub fn selected_path(&self) -> Option<&str> {
+        self.diff_result
+            .files
+            .get(self.selected_file)
+            .and_then(|f| f.change.as_ref())
+            .map(|c| c.path())
     }
 
     /// Largest `scroll` for the selected file (its last diff line).
