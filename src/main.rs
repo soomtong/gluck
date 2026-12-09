@@ -166,7 +166,7 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()>
         } else if app.notice_pending() {
             // Wake up to clear the footer notice once it expires.
             Duration::from_millis(250)
-        } else if app.pending_view_load.is_some() {
+        } else if app.has_pending_load() {
             // Wake up soon enough to run the debounced file load.
             Duration::from_millis(30)
         } else {
@@ -176,6 +176,7 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()>
             read_and_dispatch(app)?;
         }
         app.tick_pending_view_load();
+        app.tick_pending_history_load();
         flush_clipboard(app);
         // The next iteration redraws without the expired notice.
         app.expire_notice();

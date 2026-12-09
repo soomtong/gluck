@@ -128,6 +128,9 @@ pub struct App {
     /// color); see `ensure_diff_highlight`.
     pub diff_highlight: Option<crate::mode::DiffHighlight>,
     pub pending_view_load: Option<Instant>,
+    /// History j/k: the selected entry's diff loads after the same
+    /// VIEW_LOAD_DEBOUNCE quiet period (see `tick_pending_history_load`).
+    pub pending_history_load: Option<Instant>,
     // Panel geometry captured at render time for mouse hit-testing.
     pub view_tree_area: Option<Rect>,
     pub view_content_area: Option<Rect>,
@@ -194,6 +197,7 @@ impl App {
             content_cache: FileContentCache::new(32),
             diff_highlight: None,
             pending_view_load: None,
+            pending_history_load: None,
             view_tree_area: None,
             view_content_area: None,
             view_tree_offset: 0,
@@ -1699,11 +1703,14 @@ impl App {
     }
 
     /// Move the History selection one commit older (`down`) or newer.
+    /// Move the History selection one commit older (`down`) or newer. Only
+    /// the cursor moves now; the diff follows once navigation settles, so
+    /// holding j/k doesn't diff and highlight every commit passed over.
     fn history_move(&mut self, down: bool) {
-        let Mode::Diff(state) = &self.mode else {
+        let Mode::Diff(state) = &mut self.mode else {
             return;
         };
-        let Some(hist) = &state.history else {
+        let Some(hist) = &mut state.history else {
             return;
         };
         let idx = if down {
@@ -1711,29 +1718,67 @@ impl App {
         } else {
             hist.selected.saturating_sub(1)
         };
-        self.history_select(idx);
+        if idx != hist.selected {
+            hist.selected = idx;
+            self.pending_history_load = Some(Instant::now());
+        }
     }
 
+    /// Click in the History list: select and load at once.
     fn history_select(&mut self, idx: usize) {
         let Mode::Diff(state) = &mut self.mode else {
             return;
         };
-        let Some(mut hist) = state.history.take() else {
+        let Some(hist) = &mut state.history else {
             return;
         };
-        if idx >= hist.entries.len() || idx == hist.selected {
+        if idx >= hist.entries.len() {
+            return;
+        }
+        hist.selected = idx;
+        self.load_history_entry();
+    }
+
+    /// Called from the main loop: load the selected History entry's diff
+    /// once j/k navigation has settled.
+    pub fn tick_pending_history_load(&mut self) {
+        let Some(requested) = self.pending_history_load else {
+            return;
+        };
+        if requested.elapsed() >= VIEW_LOAD_DEBOUNCE {
+            self.load_history_entry();
+        }
+    }
+
+    /// Whether a debounced load is waiting, so the loop wakes up for it.
+    pub fn has_pending_load(&self) -> bool {
+        self.pending_view_load.is_some() || self.pending_history_load.is_some()
+    }
+
+    /// Show the selected History entry's diff unless it is already shown.
+    /// On failure the cursor returns to the entry still on screen.
+    fn load_history_entry(&mut self) {
+        self.pending_history_load = None;
+        let Mode::Diff(state) = &mut self.mode else {
+            return;
+        };
+        let shown = state.to.id;
+        let Some(hist) = state.history.take() else {
+            return;
+        };
+        if hist.entries[hist.selected].commit.id == shown {
             state.history = Some(hist);
             return;
         }
-        let prev = hist.selected;
-        hist.selected = idx;
         match self.history_diff_state(hist) {
             Ok(next) => {
                 self.selection = None;
                 self.mode = Mode::Diff(next);
             }
             Err(mut hist) => {
-                hist.selected = prev;
+                if let Some(pos) = hist.entries.iter().position(|e| e.commit.id == shown) {
+                    hist.selected = pos;
+                }
                 if let Mode::Diff(state) = &mut self.mode {
                     state.history = Some(hist);
                 }
@@ -1759,7 +1804,13 @@ impl App {
         let path = hist.path.clone();
         let side_by_side = hist.origin.side_by_side;
         let prev_view_file = hist.origin.prev_view_file;
-        let scroll = if side_by_side { 0 } else { state.scroll };
+        // The scroll belongs to the diff on screen, which lags the cursor
+        // while a debounced load is pending.
+        let scroll = if side_by_side || state.to.id != commit.id {
+            0
+        } else {
+            state.scroll
+        };
 
         let diff = match &parent {
             Some(p) => self
@@ -1772,6 +1823,7 @@ impl App {
             self.set_notice("could not diff this commit".into());
             return;
         };
+        self.pending_history_load = None;
         // A root commit diffs against the empty tree; `from` only keys
         // caches there (see `history_diff_state`).
         let from = parent.unwrap_or_else(|| commit.clone());
@@ -1794,6 +1846,7 @@ impl App {
     fn close_history(&mut self) {
         if let Mode::Diff(state) = &mut self.mode {
             if let Some(hist) = state.history.take() {
+                self.pending_history_load = None;
                 self.selection = None;
                 self.mode = Mode::Diff(hist.origin);
             }
@@ -4833,6 +4886,14 @@ mod tests {
         (dir, app)
     }
 
+    /// Run a pending debounced History load now.
+    fn settle_history(app: &mut App) {
+        if app.pending_history_load.is_some() {
+            app.pending_history_load = Some(Instant::now() - VIEW_LOAD_DEBOUNCE);
+            app.tick_pending_history_load();
+        }
+    }
+
     fn history_of(app: &App) -> &FileHistory {
         let Mode::Diff(s) = &app.mode else {
             panic!("expected diff")
@@ -4865,6 +4926,7 @@ mod tests {
         app.handle_key(KeyCode::Char('H'));
         app.handle_key(KeyCode::Char('j'));
         assert_eq!(history_of(&app).selected, 1);
+        settle_history(&mut app);
         let Mode::Diff(s) = &app.mode else { panic!() };
         assert_eq!(s.to.message, "First commit");
         assert_eq!(s.diff_result.files.len(), 1, "root commit diffs vs empty");
@@ -4979,5 +5041,48 @@ mod tests {
         assert!(s.history.is_none());
         assert_eq!(s.to.message, "Add a");
         assert_eq!(s.selected_path(), Some("a.txt"));
+    }
+
+    #[test]
+    fn test_history_jk_defers_diff_until_settled() {
+        let (_dir, mut app) = history_ready_app();
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j'));
+        assert_eq!(history_of(&app).selected, 1, "cursor moves at once");
+        assert!(app.pending_history_load.is_some());
+        let Mode::Diff(s) = &app.mode else { panic!() };
+        assert_eq!(s.to.message, "Third commit", "diff waits for the debounce");
+
+        // Not yet due: nothing loads.
+        app.tick_pending_history_load();
+        assert!(app.pending_history_load.is_some());
+
+        settle_history(&mut app);
+        assert!(app.pending_history_load.is_none());
+        let Mode::Diff(s) = &app.mode else { panic!() };
+        assert_eq!(s.to.message, "First commit");
+    }
+
+    #[test]
+    fn test_history_back_and_forth_settles_without_reload() {
+        let (_dir, mut app) = history_ready_app();
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Char('k'));
+        settle_history(&mut app);
+        let Mode::Diff(s) = &app.mode else { panic!() };
+        assert_eq!(s.to.message, "Third commit");
+        assert_eq!(history_of(&app).selected, 0);
+    }
+
+    #[test]
+    fn test_history_exit_drops_pending_load() {
+        let (_dir, mut app) = history_ready_app();
+        let origin = app.mode.clone();
+        app.handle_key(KeyCode::Char('H'));
+        app.handle_key(KeyCode::Char('j'));
+        app.handle_key(KeyCode::Esc);
+        assert!(app.pending_history_load.is_none());
+        assert_eq!(app.mode, origin);
     }
 }

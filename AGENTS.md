@@ -59,6 +59,7 @@ cargo run --bin glc -- report [--out FILE.md]    # search quality regression che
 - `FileContent::Text` needs both `raw` and `highlighted`; setting only `raw` silently renders plain text.
 - `ViewState.selected_file` indexes `visible` (fold-filtered), not `tree` — use `selected_entry()`/`select_path()`, and call `rebuild_visible()` after mutating `tree` or `collapsed`.
 - j/k defer loading via `pending_view_load` + `VIEW_LOAD_DEBOUNCE`; `Enter`/commit-switch paths call `load_view_file()` directly.
+- History (`DiffState.history`, `H` in Diff) j/k/^N/^P only move `FileHistory.selected` and set `pending_history_load`; the shown diff (`DiffState.to`) lags until `load_history_entry()`. Clicks load at once. Anything reading the selected entry while a load is pending must not assume it matches `to`.
 - `content_cache` is keyed `(commit oid, path)` and cleared on theme cycle. Files over `MAX_HIGHLIGHT_BYTES` skip tree-sitter.
 - Panes render only the `scroll..scroll+height` window; don't switch to `Paragraph::scroll` (cloning every line stalls big files). Word wrap is `ui/wrap.rs::wrap_spans`, not ratatui `Wrap`; `scroll` stays in logical lines.
 - `Paragraph` doesn't paint a `Line` style past its text — `fill_rows` pads tinted diff rows.
